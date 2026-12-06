@@ -1,0 +1,124 @@
+name: valgrind probe
+
+# Manual experiments for the aarch64 valgrind reports suppressed in #181.
+#
+# strings: does conda-forge valgrind 3.28 report the glibc string-function
+#   errors without cppjit, and does apt valgrind 3.22 not report them?
+#   --track-origins shows where the undefined bytes come from.
+# clang: the cppjit valgrind cell with all suppressions, run with
+#   --expensive-definedness-checks=auto and =yes and -v. Suppressions that
+#   are used under auto but not under yes are false reports that valgrind
+#   3.28's exact unsigned-compare rule already removes on that architecture.
+#
+# The other workflows are deleted on this branch so that pushing it runs
+# nothing but this probe.
+# Pushing the branch starts the probe; rerun it from the run's page.
+
+on:
+  push:
+    branches: [valgrind-probe]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  strings:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install apt valgrind
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends valgrind libc6-dbg ncurses-bin
+
+      - name: Install conda-forge valgrind
+        uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: valgrind-env
+          create-args: valgrind
+          condarc: |
+            channels:
+              - conda-forge
+
+      - name: Run the reproducers under both valgrinds
+        shell: bash
+        env:
+          TERM: xterm
+        run: |
+          set -uo pipefail
+          CONDA_VG="${MAMBA_ROOT_PREFIX:-$HOME/micromamba}/envs/valgrind-env/bin/valgrind"
+          for vg in /usr/bin/valgrind "${CONDA_VG}"; do
+            echo "::group::$(${vg} --version) ($vg)"
+            for cmd in "python -c pass" \
+                       "python -c \"import os; os.putenv('A', 'b'); os.unsetenv('A')\"" \
+                       "tput cols"; do
+              echo "----- ${cmd}"
+              eval "${vg} --track-origins=yes --num-callers=30 ${cmd}" 2>&1 \
+                | grep -E "^==[0-9]+== (Conditional|Use of|   (at|by) |  Uninitialised value was created|ERROR SUMMARY)" \
+                | head -80
+            done
+            echo "::endgroup::"
+          done
+
+  clang:
+    strategy:
+      fail-fast: false
+      matrix:
+        # x86_64 already gets the exact rule under auto, so only arm64 runs
+        # both settings; the x86_64 auto cell lists the suppressions still used.
+        include:
+          - { os: ubuntu-24.04-arm, edc: auto }
+          - { os: ubuntu-24.04-arm, edc: 'yes' }
+          - { os: ubuntu-24.04,     edc: auto }
+    runs-on: ${{ matrix.os }}
+    name: clang ${{ matrix.os }} edc=${{ matrix.edc }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ git libedit-dev libeigen3-dev libboost-dev libc6-dbg
+
+      - name: Setup valgrind
+        uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: valgrind-env
+          create-args: valgrind
+          condarc: |
+            channels:
+              - conda-forge
+
+      - name: Add valgrind to PATH
+        run: echo "${MAMBA_ROOT_PREFIX:-$HOME/micromamba}/envs/valgrind-env/bin" >> "${GITHUB_PATH}"
+
+      - name: Setup LLVM 23
+        uses: compiler-research/ci-workflows/actions/setup-llvm@main
+        with:
+          version: '23'
+          os: ${{ matrix.os }}
+          flavor: ''
+
+      # valgrind reads VALGRIND_OPTS in addition to the action's own flags;
+      # -v prints them in the preamble and lists used_suppression at exit.
+      - name: Build and test under valgrind
+        uses: compiler-research/ci-workflows/actions/build-and-test-cppjit@main
+        env:
+          VALGRIND_OPTS: -v --expensive-definedness-checks=${{ matrix.edc }}
+        with:
+          cxx-standard: '20'
+          llvm-version: '23'
+          valgrind: true
